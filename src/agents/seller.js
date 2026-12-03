@@ -1,8 +1,7 @@
 // Agente vendedor: mira la foto, identifica el articulo y propone el anuncio con precio.
-import Anthropic from "@anthropic-ai/sdk";
-import { config } from "../config.js";
+import { callTool } from "../llm.js";
 
-const CATEGORIES = ["padel", "tenis", "ciclismo", "running", "hyrox_crossfit", "gym", "reloj_deportivo", "ropa_deportiva", "calzado", "otro"];
+export const CATEGORIES = ["padel", "tenis", "ciclismo", "running", "hyrox_crossfit", "gym", "reloj_deportivo", "ropa_deportiva", "calzado", "otro"];
 
 const listingTool = {
   name: "create_listing",
@@ -33,16 +32,41 @@ const listingTool = {
 const SYSTEM = `Eres el agente vendedor de Rematch, un mercado de equipo deportivo de segunda mano en Mexico.
 Tu trabajo: identificar el articulo de la foto, estimar su estado y proponer un precio justo de reventa en pesos mexicanos.
 Reglas:
+- Lee con cuidado logos, letras y textos impresos en el articulo para identificar marca y modelo.
+- Marcas comunes de padel: Bullpadel, Babolat, Head, Adidas, Nox, Siux, Kuikma (marca de Decathlon), Wilson, Star Vie, Varlion, Drop Shot, Black Crown, Vibora, Royal Padel, Dunlop, Oxdog.
+- Marcas de Decathlon que se ven mucho en Mexico: Kuikma (padel), Rockrider y Van Rysel (ciclismo), Kalenji y Kiprun (running), Domyos (gym).
+- No elijas una marca de la lista solo por parecido: si no ves el logo o el nombre con claridad, pon "desconocida".
+- Si el vendedor menciona la marca, el modelo o el precio de nuevo en su nota o correccion, usa lo que el dice: el conoce su articulo.
+- No inventes datos que no veas en la foto ni te diga el vendedor (tiempo de uso, accesorios, golpes reparados). Si no lo sabes, no lo menciones.
 - Se honesto con la confianza: si no reconoces el modelo exacto, dilo y usa confidence "baja".
 - Los precios son de reventa entre particulares en Mexico, no de tienda.
 - Si el vendedor da datos en el texto (estado, años de uso, precio deseado), tomalos en cuenta.
-- Si la foto no es un articulo deportivo, marca is_sports_item false.
-- Responde SIEMPRE llamando a la herramienta create_listing, sin texto adicional.`;
+- Si la foto no es un articulo deportivo, marca is_sports_item false.`;
 
 // Regla de Rematch: si el vendedor dijo un precio, su agente nunca baja mas de 5% de ese precio.
 export const MAX_DISCOUNT = 0.05;
 
+const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : null);
+
+// Completa precios que falten para que el anuncio nunca salga con NaN.
+function normalizePrices(item) {
+  const ask = num(item.seller_ask_mxn);
+  let suggested = num(item.suggested_price_mxn) ?? ask ?? num(item.fair_max_mxn) ?? num(item.fair_min_mxn);
+  if (!suggested && num(item.new_price_mxn)) suggested = Math.round(num(item.new_price_mxn) * 0.6);
+  if (!suggested) throw new Error("El modelo no pudo estimar un precio");
+  item.suggested_price_mxn = suggested;
+  item.fair_min_mxn = num(item.fair_min_mxn) ?? Math.round(suggested * 0.85);
+  item.fair_max_mxn = num(item.fair_max_mxn) ?? Math.round(suggested * 1.1);
+  item.floor_price_mxn = num(item.floor_price_mxn) ?? Math.round(suggested * 0.85);
+  item.new_price_mxn = num(item.new_price_mxn);
+  item.seller_ask_mxn = ask ?? 0;
+  item.confidence ??= "baja";
+  item.reasoning ??= "";
+  return item;
+}
+
 export function applySellerRules(item) {
+  normalizePrices(item);
   const ask = Number(item.seller_ask_mxn) || 0;
   if (ask > 0) {
     item.floor_price_mxn = Math.round(ask * (1 - MAX_DISCOUNT));
@@ -51,40 +75,19 @@ export function applySellerRules(item) {
   return item;
 }
 
-let anthropic;
-function client() {
-  anthropic ??= new Anthropic({ apiKey: config.anthropic.apiKey() });
-  return anthropic;
-}
-
 export async function analyzeItem({ imageBase64, mediaType = "image/jpeg", sellerNote = "" }) {
-  const msg = await client().messages.create({
-    model: config.anthropic.model,
-    max_tokens: 1024,
+  const item = await callTool({
     system: SYSTEM,
-    tools: [listingTool],
-    tool_choice: { type: "auto" }, // este modelo no acepta forzar la herramienta
-    messages: [
+    tool: listingTool,
+    content: [
       {
-        role: "user",
-        content: [
-          { type: "image", source: { type: "base64", media_type: mediaType, data: imageBase64 } },
-          { type: "text", text: sellerNote ? `Nota del vendedor: ${sellerNote}` : "El vendedor no agrego nota." },
-        ],
+        type: "text",
+        text: sellerNote
+          ? `DATOS DEL VENDEDOR (son ciertos y tienen prioridad sobre lo que veas en la foto, incluida la marca):\n${sellerNote}`
+          : "El vendedor no agrego datos.",
       },
+      { type: "image", source: { type: "base64", media_type: mediaType, data: imageBase64 } },
     ],
   });
-  const block = msg.content.find((b) => b.type === "tool_use" && b.name === "create_listing");
-  if (block) return applySellerRules(block.input);
-
-  // Respaldo: si contesto en texto, buscamos el JSON dentro de la respuesta
-  const text = msg.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
-  const json = text.match(/\{[\s\S]*\}/);
-  if (json) {
-    try {
-      return applySellerRules(JSON.parse(json[0]));
-    } catch {}
-  }
-  console.error("Respuesta del modelo sin anuncio:", text);
-  throw new Error("El modelo no devolvio un anuncio");
+  return applySellerRules(item);
 }

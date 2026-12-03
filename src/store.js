@@ -1,43 +1,52 @@
-// Almacen simple de anuncios en un JSON local. Suficiente para el hackathon.
+// Almacen simple en archivos JSON locales (anuncios, negociaciones). Suficiente para el hackathon.
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
-const FILE = path.resolve("data/listings.json");
+const file = (name) => path.resolve(`data/${name}.json`);
 
-function load() {
+function load(name) {
   try {
-    return JSON.parse(fs.readFileSync(FILE, "utf8"));
+    return JSON.parse(fs.readFileSync(file(name), "utf8"));
   } catch {
     return {};
   }
 }
 
-function save(db) {
-  fs.mkdirSync(path.dirname(FILE), { recursive: true });
-  fs.writeFileSync(FILE, JSON.stringify(db, null, 2));
+function save(name, db) {
+  fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+  fs.writeFileSync(file(name), JSON.stringify(db, null, 2));
 }
 
-export function createListing(data) {
-  const db = load();
-  const id = crypto.randomBytes(3).toString("hex");
-  db[id] = { id, status: "draft", createdAt: new Date().toISOString(), ...data };
-  save(db);
-  return db[id];
+function collection(name) {
+  return {
+    create(data) {
+      const db = load(name);
+      const id = crypto.randomBytes(3).toString("hex");
+      db[id] = { id, createdAt: new Date().toISOString(), ...data };
+      save(name, db);
+      return db[id];
+    },
+    get(id) {
+      return load(name)[id] ?? null;
+    },
+    update(id, patch) {
+      const db = load(name);
+      if (!db[id]) return null;
+      db[id] = { ...db[id], ...patch, updatedAt: new Date().toISOString() };
+      save(name, db);
+      return db[id];
+    },
+    list(filter = () => true) {
+      return Object.values(load(name)).filter(filter);
+    },
+  };
 }
 
-export function getListing(id) {
-  return load()[id] ?? null;
-}
+export const listings = collection("listings");
+export const negotiations = collection("negotiations");
 
-export function updateListing(id, patch) {
-  const db = load();
-  if (!db[id]) return null;
-  db[id] = { ...db[id], ...patch, updatedAt: new Date().toISOString() };
-  save(db);
-  return db[id];
-}
-
-export function listListings(filter = () => true) {
-  return Object.values(load()).filter(filter);
-}
+// Compatibilidad con el paso 2
+export const createListing = (d) => listings.create({ status: "draft", ...d });
+export const getListing = (id) => listings.get(id);
+export const updateListing = (id, p) => listings.update(id, p);

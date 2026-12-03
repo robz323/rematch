@@ -2,7 +2,9 @@ import { Bot, InlineKeyboard } from "grammy";
 import { config } from "./config.js";
 import { getHbarBalance, hashscan, logEvent } from "./hedera.js";
 import { analyzeItem, MAX_DISCOUNT } from "./agents/seller.js";
-import { createListing, getListing, updateListing } from "./store.js";
+import { createListing, getListing, negotiations, updateListing } from "./store.js";
+import { findMatches, parseRequest } from "./agents/buyer.js";
+import { negotiate } from "./agents/negotiation.js";
 import { clean, listingCard, mxn } from "./format.js";
 
 const bot = new Bot(config.telegramToken());
@@ -25,7 +27,8 @@ bot.command("start", (ctx) =>
     "Hola, soy Rematch 🎾\n\n" +
       "Tu agente vende tu equipo deportivo por ti: palas, bicis, tenis, relojes y más.\n\n" +
       "Mándame una foto de lo que quieres vender. Si quieres, agrega en el texto el estado o cuánto quieres por él.\n\n" +
-      "Comandos:\n/saldo  ver el saldo de la cuenta en Hedera\n/ping  probar que estoy vivo",
+      "¿Buscas algo? Escribe /buscar y lo que quieres, por ejemplo:\n/buscar pala de pádel, tengo 1,500\n\n" +
+      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/saldo  ver el saldo de la cuenta en Hedera\n/ping  probar que estoy vivo",
   ),
 );
 
@@ -40,6 +43,19 @@ bot.command("saldo", async (ctx) => {
   }
 });
 
+async function downloadPhoto(ctx, fileId) {
+  const file = await ctx.api.getFile(fileId);
+  const url = `https://api.telegram.org/file/bot${config.telegramToken()}/${file.file_path}`;
+  return Buffer.from(await (await fetch(url)).arrayBuffer()).toString("base64");
+}
+
+const listingButtons = (id) =>
+  new InlineKeyboard()
+    .text("✅ Publicar", `pub:${id}`)
+    .row()
+    .text("✏️ Cambiar precio", `price:${id}`)
+    .text("🛠️ Corregir datos", `fix:${id}`);
+
 // Agente vendedor: foto -> anuncio con precio
 bot.on("message:photo", async (ctx) => {
   if (!config.anthropic.hasKey()) {
@@ -50,9 +66,7 @@ bot.on("message:photo", async (ctx) => {
 
   try {
     const photo = ctx.message.photo.at(-1); // la de mayor resolucion
-    const file = await ctx.api.getFile(photo.file_id);
-    const url = `https://api.telegram.org/file/bot${config.telegramToken()}/${file.file_path}`;
-    const imageBase64 = Buffer.from(await (await fetch(url)).arrayBuffer()).toString("base64");
+    const imageBase64 = await downloadPhoto(ctx, photo.file_id);
 
     const item = await analyzeItem({ imageBase64, sellerNote: ctx.message.caption ?? "" });
 
@@ -67,11 +81,10 @@ bot.on("message:photo", async (ctx) => {
       sellerName: ctx.from.first_name,
       chatId: ctx.chat.id,
       photoFileId: photo.file_id,
+      sellerNote: ctx.message.caption ?? "",
     });
 
-    const kb = new InlineKeyboard()
-      .text("✅ Publicar", `pub:${listing.id}`)
-      .text("✏️ Cambiar precio", `price:${listing.id}`);
+    const kb = listingButtons(listing.id);
 
     await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
     await ctx.replyWithPhoto(photo.file_id, {
@@ -111,32 +124,189 @@ bot.callbackQuery(/^pub:(.+)$/, async (ctx) => {
   );
 });
 
-// Cambiar precio: el siguiente numero que escriba el vendedor
-const awaitingPrice = new Map(); // userId -> listingId
+// El siguiente texto que escriba el vendedor: un precio nuevo o una correccion
+const awaiting = new Map(); // userId -> { kind: "price" | "fix", listingId }
 
 bot.callbackQuery(/^price:(.+)$/, async (ctx) => {
-  awaitingPrice.set(ctx.from.id, ctx.match[1]);
+  awaiting.set(ctx.from.id, { kind: "price", listingId: ctx.match[1] });
   await ctx.answerCallbackQuery();
   await ctx.reply("¿En cuánto lo quieres publicar? Escríbeme solo el número en pesos, por ejemplo: 2300");
 });
 
-bot.on("message:text", async (ctx, next) => {
-  const listingId = awaitingPrice.get(ctx.from.id);
-  if (!listingId) return next();
-  const price = Number(ctx.message.text.replace(/[^\d.]/g, ""));
-  if (!price) return ctx.reply("Escríbeme solo el número, por ejemplo: 2300");
+bot.callbackQuery(/^fix:(.+)$/, async (ctx) => {
+  awaiting.set(ctx.from.id, { kind: "fix", listingId: ctx.match[1] });
+  await ctx.answerCallbackQuery();
+  await ctx.reply(
+    "¿Qué corrijo? Escríbemelo como se lo dirías a alguien, por ejemplo:\n" +
+      "\"Es Kuikma, no Oxdog. Nueva cuesta 2,799\"",
+  );
+});
 
-  awaitingPrice.delete(ctx.from.id);
-  const listing = getListing(listingId);
-  const floor = Math.round(price * (1 - MAX_DISCOUNT));
-  const updated = updateListing(listingId, { suggested_price_mxn: price, floor_price_mxn: floor });
+bot.on("message:text", async (ctx, next) => {
+  const pending = awaiting.get(ctx.from.id);
+  if (!pending || ctx.message.text.startsWith("/")) return next();
+  awaiting.delete(ctx.from.id);
+  const listing = getListing(pending.listingId);
+  if (!listing) return ctx.reply("No encontré ese anuncio.");
+
+  let updated;
+  if (pending.kind === "price") {
+    const price = Number(ctx.message.text.replace(/[^\d.]/g, ""));
+    if (!price) {
+      awaiting.set(ctx.from.id, pending);
+      return ctx.reply("Escríbeme solo el número, por ejemplo: 2300");
+    }
+    updated = updateListing(listing.id, {
+      suggested_price_mxn: price,
+      seller_ask_mxn: price,
+      floor_price_mxn: Math.round(price * (1 - MAX_DISCOUNT)),
+    });
+  } else {
+    // Correccion: el agente vuelve a analizar la foto con lo que dice el vendedor
+    await ctx.replyWithChatAction("typing");
+    const status = await ctx.reply("🛠️ Entendido, mi agente está corrigiendo el anuncio...");
+    try {
+      const note = [
+        listing.sellerNote && `Nota original del vendedor: ${listing.sellerNote}`,
+        `CORRECCION DEL VENDEDOR (tiene prioridad sobre lo que veas en la foto): ${ctx.message.text}`,
+      ].filter(Boolean).join("\n");
+      const item = await analyzeItem({ imageBase64: await downloadPhoto(ctx, listing.photoFileId), sellerNote: note });
+      const corrections = [...(listing.corrections ?? []), ctx.message.text];
+      updated = updateListing(listing.id, { ...item, sellerNote: note, corrections });
+      await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
+    } catch (err) {
+      console.error(err);
+      return ctx.api.editMessageText(ctx.chat.id, status.message_id, "😵 No pude corregir el anuncio. Intenta otra vez.");
+    }
+  }
 
   await ctx.replyWithPhoto(updated.photoFileId, {
     caption: listingCard(updated),
     parse_mode: "Markdown",
-    reply_markup: new InlineKeyboard().text("✅ Publicar", `pub:${listingId}`).text("✏️ Cambiar precio", `price:${listingId}`),
+    reply_markup: listingButtons(updated.id),
   });
 });
+
+// ---------- Agente comprador + negociacion entre agentes ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const LABEL = { buyer: "🛒 Agente comprador", seller: "🏷️ Agente vendedor" };
+
+bot.command("buscar", async (ctx) => {
+  const query = ctx.match?.trim();
+  if (!query) return ctx.reply("Dime qué buscas y tu presupuesto, por ejemplo:\n/buscar pala de pádel, tengo 1,500");
+  if (!config.anthropic.hasKey()) return ctx.reply("Falta ANTHROPIC_API_KEY en el .env.");
+
+  await ctx.replyWithChatAction("typing");
+  let search;
+  try {
+    search = await parseRequest(query);
+  } catch (err) {
+    console.error(err);
+    return ctx.reply("😵 Mi agente no entendió la búsqueda. Intenta de otra forma.");
+  }
+  if (!search.max_budget_mxn) {
+    return ctx.reply("¿Cuál es tu presupuesto máximo? Por ejemplo:\n/buscar " + query + ", tengo 1,500");
+  }
+
+  const [listing] = findMatches(search);
+  if (!listing) {
+    return ctx.reply(`🔎 Busqué "${search.summary}" y por ahora no hay nada publicado. Te aviso cuando aparezca algo.`);
+  }
+
+  const budget = search.max_budget_mxn;
+  await ctx.replyWithPhoto(listing.photoFileId, {
+    caption: `🔎 Encontré esto para ti:\n\n${listingCard({ ...listing, floor_price_mxn: undefined }).split("\n🤝")[0]}\n\n🛒 Voy a negociar por ti. Tu tope: *${mxn(budget)}*`,
+    parse_mode: "Markdown",
+  });
+
+  const neg = negotiations.create({
+    listingId: listing.id,
+    buyerId: ctx.from.id,
+    buyerName: ctx.from.first_name,
+    buyerChatId: ctx.chat.id,
+    sellerChatId: listing.chatId,
+    budget,
+    status: "negotiating",
+  });
+  await audit({ type: "negotiation_started", negotiationId: neg.id, listingId: listing.id, listPriceMxn: listing.suggested_price_mxn });
+
+  const result = await negotiate({
+    listing,
+    budget,
+    onMessage: async (m) => {
+      await ctx.replyWithChatAction("typing");
+      await sleep(1200);
+      await ctx.reply(`${LABEL[m.from]}\n${m.text}`);
+      await audit({ type: "offer", negotiationId: neg.id, from: m.from, round: m.round, priceMxn: m.price });
+    },
+  });
+
+  negotiations.update(neg.id, { status: result.outcome, price: result.price, rounds: result.rounds });
+  await sleep(800);
+
+  if (result.outcome === "deal") return announceDeal(ctx, neg.id, listing, result.price);
+
+  if (result.outcome === "needs_approval") {
+    return ctx.reply(
+      `✋ El vendedor no baja de *${mxn(result.price)}* y tu tope era ${mxn(budget)}.\n\nNo voy a pasar tu presupuesto sin tu permiso. ¿Lo subo?`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: new InlineKeyboard()
+          .text(`✅ Sí, subir a ${mxn(result.price)}`, `approve:${neg.id}`)
+          .text("❌ No, déjalo", `reject:${neg.id}`),
+      },
+    );
+  }
+
+  await audit({ type: "no_deal", negotiationId: neg.id });
+  return ctx.reply(`🤷 No hubo trato: el vendedor pide mínimo ${mxn(result.price ?? listing.floor_price_mxn)}, muy arriba de tu tope de ${mxn(budget)}. Sigo buscando.`);
+});
+
+async function announceDeal(ctx, negId, listing, price) {
+  negotiations.update(negId, { status: "deal", price });
+  updateListing(listing.id, { status: "reserved", reservedBy: negId });
+  const txId = await audit({ type: "deal", negotiationId: negId, listingId: listing.id, priceMxn: price });
+
+  await ctx.reply(
+    `🤝 *¡Trato cerrado en ${mxn(price)}!*\n\n${clean(listing.title)}\nPublicado en ${mxn(listing.suggested_price_mxn)}, ahorraste ${mxn(listing.suggested_price_mxn - price)}.` +
+      (txId ? `\n\n🔗 Negociación registrada en Hedera: ${hashscan(`topic/${config.hedera.topicId()}`)}` : ""),
+    {
+      parse_mode: "Markdown",
+      link_preview_options: { is_disabled: true },
+      reply_markup: new InlineKeyboard().text("💳 Pagar en escrow", `pay:${negId}`),
+    },
+  );
+
+  // Aviso al vendedor si es otra persona
+  if (listing.chatId && listing.chatId !== ctx.chat.id) {
+    await ctx.api.sendMessage(listing.chatId,
+      `🎉 Tu agente vendió *${clean(listing.title)}* en ${mxn(price)}. En cuanto el comprador pague, el dinero queda en escrow hasta la entrega.`,
+      { parse_mode: "Markdown" }).catch(() => {});
+  }
+}
+
+bot.callbackQuery(/^approve:(.+)$/, async (ctx) => {
+  const neg = negotiations.get(ctx.match[1]);
+  if (!neg || neg.status !== "needs_approval") return ctx.answerCallbackQuery("Esta negociación ya terminó");
+  await ctx.answerCallbackQuery("Autorizado");
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+  await audit({ type: "human_approval", negotiationId: neg.id, approved: true, priceMxn: neg.price });
+  await ctx.reply(`${LABEL.buyer}\nVa, mi humano autorizó. Cerramos en ${mxn(neg.price)}.`);
+  return announceDeal(ctx, neg.id, getListing(neg.listingId), neg.price);
+});
+
+bot.callbackQuery(/^reject:(.+)$/, async (ctx) => {
+  const neg = negotiations.get(ctx.match[1]);
+  if (!neg) return ctx.answerCallbackQuery();
+  negotiations.update(neg.id, { status: "rejected" });
+  await ctx.answerCallbackQuery("Listo");
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+  await audit({ type: "human_approval", negotiationId: neg.id, approved: false });
+  await ctx.reply("👍 No pasé tu presupuesto. Sigo buscando opciones para ti.");
+});
+
+// Paso 4: escrow en Hedera
+bot.callbackQuery(/^pay:(.+)$/, (ctx) => ctx.answerCallbackQuery("El escrow lo conectamos en el siguiente paso 💳"));
 
 bot.catch((err) => console.error("Error en el bot:", err));
 
