@@ -9,12 +9,16 @@
   },
   "scripts": {
     "check:hedera": "node scripts/hedera-check.js",
-    "bot": "node src/bot.js"
+    "bot": "node src/bot.js",
+    "setup:onchain": "node scripts/setup-onchain.js",
+    "debug:tx": "node scripts/debug-tx.js"
   },
   "dependencies": {
     "@hashgraph/sdk": "^2.50.0",
     "dotenv": "^16.4.5",
     "grammy": "^1.30.0",
-    "@anthropic-ai/sdk": "^0.60.0"
+    "@anthropic-ai/sdk": "^0.60.0",
+    "qrcode": "^1.5.4",
+    "viem": "^2.21.0"
   }
 }

@@ -21,5 +21,7 @@ export const config = {
     accountId: () => required("HEDERA_ACCOUNT_ID"),
     privateKey: () => required("HEDERA_PRIVATE_KEY").replace(/^0x/, ""),
     topicId: () => process.env.HEDERA_TOPIC_ID?.trim() || null,
+    tokenId: () => process.env.HEDERA_TOKEN_ID?.trim() || null,
+    escrowId: () => process.env.ESCROW_CONTRACT_ID?.trim() || null,
   },
 };

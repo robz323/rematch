@@ -1,8 +1,10 @@
-import { Bot, InlineKeyboard } from "grammy";
+import { Bot, InlineKeyboard, InputFile } from "grammy";
+import QRCode from "qrcode";
 import { config } from "./config.js";
 import { getHbarBalance, hashscan, logEvent } from "./hedera.js";
 import { analyzeItem, MAX_DISCOUNT } from "./agents/seller.js";
-import { createListing, getListing, negotiations, updateListing } from "./store.js";
+import { createListing, deals, getListing, negotiations, updateListing } from "./store.js";
+import { WELCOME_BALANCE_MXN, ensureWallet, fundDeal, pesoBalance, releaseDeal, txLink } from "./onchain.js";
 import { findMatches, parseRequest } from "./agents/buyer.js";
 import { negotiate } from "./agents/negotiation.js";
 import { clean, listingCard, mxn } from "./format.js";
@@ -22,24 +24,40 @@ async function audit(event) {
   }
 }
 
-bot.command("start", (ctx) =>
-  ctx.reply(
+bot.command("start", async (ctx) => {
+  if (ctx.match?.startsWith("r_")) return handleRelease(ctx, ctx.match);
+  return ctx.reply(
     "Hola, soy Rematch 🎾\n\n" +
       "Tu agente vende tu equipo deportivo por ti: palas, bicis, tenis, relojes y más.\n\n" +
       "Mándame una foto de lo que quieres vender. Si quieres, agrega en el texto el estado o cuánto quieres por él.\n\n" +
       "¿Buscas algo? Escribe /buscar y lo que quieres, por ejemplo:\n/buscar pala de pádel, tengo 1,500\n\n" +
-      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/saldo  ver el saldo de la cuenta en Hedera\n/ping  probar que estoy vivo",
-  ),
-);
+      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/cartera  ver tu saldo\n/ping  probar que estoy vivo",
+  );
+});
 
 bot.command("ping", (ctx) => ctx.reply("pong 🏓"));
 
-bot.command("saldo", async (ctx) => {
+async function showWallet(ctx) {
+  if (!config.hedera.tokenId()) {
+    return ctx.reply(`Saldo de la cuenta operadora en Hedera: ${await getHbarBalance()}`);
+  }
+  await ctx.replyWithChatAction("typing");
+  const w = await ensureWallet(ctx.from.id, ctx.from.first_name);
+  // Recien creada, el Mirror Node todavia no la ve: ya sabemos que tiene el saldo de bienvenida.
+  const balance = w.created ? WELCOME_BALANCE_MXN : await pesoBalance(w.accountId);
+  await ctx.reply(
+    (w.created ? `👛 Te creé tu cartera Rematch con ${mxn(WELCOME_BALANCE_MXN)} pesos de prueba para que pruebes comprar y vender.\n\n` : "") +
+      `👛 Tu cartera: *${mxn(balance ?? 0)}* (pesos de prueba)\n\n🔗 Ver en Hedera: https://hashscan.io/${config.hedera.network}/account/${w.accountId}`,
+    { parse_mode: "Markdown", link_preview_options: { is_disabled: true } },
+  );
+}
+
+bot.command(["cartera", "saldo"], async (ctx) => {
   try {
-    await ctx.reply(`Saldo en Hedera ${config.hedera.network}: ${await getHbarBalance()}`);
+    await showWallet(ctx);
   } catch (err) {
     console.error(err);
-    await ctx.reply("No pude leer el saldo en Hedera. Revisa la consola.");
+    await ctx.reply("No pude leer tu cartera en Hedera. Intenta en un momento.");
   }
 });
 
@@ -268,19 +286,20 @@ async function announceDeal(ctx, negId, listing, price) {
   const txId = await audit({ type: "deal", negotiationId: negId, listingId: listing.id, priceMxn: price });
 
   await ctx.reply(
-    `🤝 *¡Trato cerrado en ${mxn(price)}!*\n\n${clean(listing.title)}\nPublicado en ${mxn(listing.suggested_price_mxn)}, ahorraste ${mxn(listing.suggested_price_mxn - price)}.` +
+    `🤝 *¡Trato cerrado en ${mxn(price)}!*\n\n${clean(listing.title)}\nPublicado en ${mxn(listing.suggested_price_mxn)}, ahorraste ${mxn(listing.suggested_price_mxn - price)}.\n\n` +
+      `🔒 Con *Pago protegido* tu dinero queda guardado y el vendedor lo recibe solo cuando tú le muestres tu código QR al recibir el artículo. Si no hay entrega en 72 horas, te lo regresamos.` +
       (txId ? `\n\n🔗 Negociación registrada en Hedera: ${hashscan(`topic/${config.hedera.topicId()}`)}` : ""),
     {
       parse_mode: "Markdown",
       link_preview_options: { is_disabled: true },
-      reply_markup: new InlineKeyboard().text("💳 Pagar en escrow", `pay:${negId}`),
+      reply_markup: new InlineKeyboard().text("🔒 Pagar protegido", `pay:${negId}`),
     },
   );
 
   // Aviso al vendedor si es otra persona
   if (listing.chatId && listing.chatId !== ctx.chat.id) {
     await ctx.api.sendMessage(listing.chatId,
-      `🎉 Tu agente vendió *${clean(listing.title)}* en ${mxn(price)}. En cuanto el comprador pague, el dinero queda en escrow hasta la entrega.`,
+      `🎉 Tu agente vendió *${clean(listing.title)}* en ${mxn(price)}. En cuanto el comprador pague, el dinero queda protegido hasta la entrega.`,
       { parse_mode: "Markdown" }).catch(() => {});
   }
 }
@@ -305,8 +324,113 @@ bot.callbackQuery(/^reject:(.+)$/, async (ctx) => {
   await ctx.reply("👍 No pasé tu presupuesto. Sigo buscando opciones para ti.");
 });
 
-// Paso 4: escrow en Hedera
-bot.callbackQuery(/^pay:(.+)$/, (ctx) => ctx.answerCallbackQuery("El escrow lo conectamos en el siguiente paso 💳"));
+// ---------- Pago protegido (escrow en Hedera) ----------
+// En el demo una misma persona puede ser vendedor y comprador: le damos al comprador otra cartera.
+const buyerWalletKey = (buyerId, sellerId) => (buyerId === sellerId ? `${buyerId}-comprador` : String(buyerId));
+
+bot.callbackQuery(/^pay:(.+)$/, async (ctx) => {
+  const neg = negotiations.get(ctx.match[1]);
+  if (!neg || neg.status !== "deal") return ctx.answerCallbackQuery("Esta compra ya no está disponible");
+  if (deals.get(neg.id)) return ctx.answerCallbackQuery("Ya pagaste esta compra");
+  if (!config.hedera.escrowId()) return ctx.answerCallbackQuery("Falta configurar el pago protegido (npm run setup:onchain)");
+  await ctx.answerCallbackQuery("Procesando tu pago...");
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+
+  const listing = getListing(neg.listingId);
+  const status = await ctx.reply("🔒 Preparando tu pago protegido...");
+  const step = (t) => ctx.api.editMessageText(ctx.chat.id, status.message_id, t).catch(() => {});
+
+  try {
+    await step("👛 Revisando tu cartera...");
+    const buyer = await ensureWallet(buyerWalletKey(ctx.from.id, listing.sellerId), `${ctx.from.first_name} (comprador)`);
+    const seller = await ensureWallet(listing.sellerId, listing.sellerName);
+    const balance = buyer.created ? WELCOME_BALANCE_MXN : await pesoBalance(buyer.accountId);
+    if (balance !== null && balance < neg.price) {
+      return step(`😕 Tu saldo (${mxn(balance)}) no alcanza para ${mxn(neg.price)}.`);
+    }
+
+    await step(`🔒 Guardando ${mxn(neg.price)} en el contrato de pago protegido en Hedera...`);
+    const deal = await fundDeal({ negotiationId: neg.id, buyer, seller, priceMxn: neg.price });
+    deals.put(neg.id, {
+      negotiationId: neg.id,
+      listingId: listing.id,
+      buyerAccount: buyer.accountId,
+      sellerAccount: seller.accountId,
+      sellerId: listing.sellerId,
+      sellerChatId: listing.chatId,
+      buyerChatId: ctx.chat.id,
+      priceMxn: neg.price,
+      secretHash: deal.secretHash, // el secreto NO se guarda: solo va en el QR
+      deadline: deal.deadline,
+      fundTx: deal.txId,
+      status: "funded",
+    });
+    updateListing(listing.id, { status: "paid" });
+    await audit({ type: "payment_protected", negotiationId: neg.id, priceMxn: neg.price, fundTx: deal.txId });
+
+    // QR = link de Telegram que abre el bot con el secreto. El vendedor lo escanea con su camara.
+    const me = await ctx.api.getMe();
+    const releaseLink = `https://t.me/${me.username}?start=r_${neg.id}_${deal.secret}`;
+    const qr = await QRCode.toBuffer(releaseLink, { width: 600, margin: 2 });
+
+    await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
+    await ctx.reply(
+      `✅ *Pago protegido listo*\n\n${mxn(neg.price)} quedaron guardados en un contrato en Hedera. Nadie los puede mover, ni siquiera Rematch.\n\n` +
+        `🔗 Ver el pago en Hedera: ${txLink(deal.txId)}`,
+      { parse_mode: "Markdown", link_preview_options: { is_disabled: true } },
+    );
+    await ctx.replyWithPhoto(new InputFile(qr, "rematch-qr.png"), {
+      caption:
+        "📱 Este es tu código de entrega.\n\n" +
+        "Cuando tengas el artículo en tus manos y estés conforme, enséñaselo al vendedor para que lo escanee con la cámara de su celular. En ese momento recibe su dinero.\n\n" +
+        "⚠️ No lo compartas antes de recibir el artículo.",
+    });
+
+    if (listing.chatId && listing.chatId !== ctx.chat.id) {
+      await ctx.api.sendMessage(listing.chatId,
+        `💰 El comprador ya pagó ${mxn(neg.price)} por *${clean(listing.title)}*. El dinero está protegido.\n\nCuando se vean, entrega el artículo y escanea el QR del comprador con la cámara de tu celular para recibir tu pago.`,
+        { parse_mode: "Markdown" }).catch(() => {});
+    }
+  } catch (err) {
+    console.error(err);
+    await step(`😵 No se pudo completar el pago protegido: ${err.message}`);
+  }
+});
+
+// El vendedor escanea el QR: Telegram abre el bot con /start r_<negociacion>_<secreto>
+async function handleRelease(ctx, payload) {
+  const m = payload.match(/^r_([0-9a-f]+)_([0-9a-f]{48})$/);
+  const deal = m && deals.get(m[1]);
+  if (!deal) return ctx.reply("Este código de entrega no es válido.");
+  if (deal.status === "released") return ctx.reply("✅ Este pago ya se había liberado.");
+  if (ctx.from.id !== deal.sellerId) {
+    return ctx.reply("🔒 Este código es para el vendedor. Enséñaselo para que lo escanee cuando te entregue el artículo.");
+  }
+
+  const status = await ctx.reply("📱 Código recibido. Liberando tu pago en Hedera...");
+  try {
+    const { txId } = await releaseDeal({ negotiationId: deal.negotiationId, secretHex: m[2] });
+    deals.update(deal.negotiationId, { status: "released", releaseTx: txId });
+    updateListing(deal.listingId, { status: "sold" });
+    await audit({ type: "payment_released", negotiationId: deal.negotiationId, priceMxn: deal.priceMxn, releaseTx: txId });
+
+    const listing = getListing(deal.listingId);
+    const balance = await pesoBalance(deal.sellerAccount, { afterMs: 6000 });
+    await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
+    await ctx.reply(
+      `🎉 *¡Venta completada!*\n\nRecibiste *${mxn(deal.priceMxn)}* por ${clean(listing?.title)}.` +
+        (balance !== null ? `\n👛 Tu cartera: ${mxn(balance)}` : "") +
+        `\n\n🔗 Ver en Hedera: ${txLink(txId)}`,
+      { parse_mode: "Markdown", link_preview_options: { is_disabled: true } },
+    );
+    if (deal.buyerChatId !== ctx.chat.id) {
+      await ctx.api.sendMessage(deal.buyerChatId, `✅ Entrega confirmada. El vendedor recibió su pago por ${clean(listing?.title)}. ¡Disfrútala! 🎾`).catch(() => {});
+    }
+  } catch (err) {
+    console.error(err);
+    await ctx.api.editMessageText(ctx.chat.id, status.message_id, `😵 No se pudo liberar el pago: ${err.message}`).catch(() => {});
+  }
+}
 
 bot.catch((err) => console.error("Error en el bot:", err));
 

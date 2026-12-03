@@ -27,6 +27,12 @@ function collection(name) {
       save(name, db);
       return db[id];
     },
+    put(id, data) {
+      const db = load(name);
+      db[id] = { id, createdAt: new Date().toISOString(), ...data };
+      save(name, db);
+      return db[id];
+    },
     get(id) {
       return load(name)[id] ?? null;
     },
@@ -45,6 +51,8 @@ function collection(name) {
 
 export const listings = collection("listings");
 export const negotiations = collection("negotiations");
+export const wallets = collection("wallets"); // demo: llaves custodiadas por el bot
+export const deals = collection("deals");
 
 // Compatibilidad con el paso 2
 export const createListing = (d) => listings.create({ status: "draft", ...d });

@@ -1,5 +1,6 @@
 import {
   AccountBalanceQuery,
+  Hbar,
   AccountId,
   Client,
   PrivateKey,
@@ -18,6 +19,9 @@ export function getClient() {
   client.setMaxAttempts(30);
   client.setMaxBackoff(16_000);
   client.setRequestTimeout(180_000);
+  // El default de fee es bajo para desplegar contratos: le damos mas margen (solo se cobra lo que cuesta).
+  client.setDefaultMaxTransactionFee(new Hbar(50));
+  client.setDefaultMaxQueryPayment(new Hbar(5));
   client.setOperator(
     AccountId.fromString(config.hedera.accountId()),
     PrivateKey.fromStringECDSA(config.hedera.privateKey()),
