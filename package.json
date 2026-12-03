@@ -1,0 +1,20 @@
+{
+  "name": "rematch",
+  "version": "0.1.0",
+  "description": "Your agent sells your sports gear for you. Agent-to-agent negotiation, stablecoin escrow on Hedera, ENS reputation.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check:hedera": "node scripts/hedera-check.js",
+    "bot": "node src/bot.js"
+  },
+  "dependencies": {
+    "@hashgraph/sdk": "^2.50.0",
+    "dotenv": "^16.4.5",
+    "grammy": "^1.30.0",
+    "@anthropic-ai/sdk": "^0.60.0"
+  }
+}
