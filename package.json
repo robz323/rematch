@@ -11,7 +11,8 @@
     "check:hedera": "node scripts/hedera-check.js",
     "bot": "node src/bot.js",
     "setup:onchain": "node scripts/setup-onchain.js",
-    "debug:tx": "node scripts/debug-tx.js"
+    "debug:tx": "node scripts/debug-tx.js",
+    "test:x402": "node scripts/x402-test.js"
   },
   "dependencies": {
     "@hashgraph/sdk": "^2.50.0",
@@ -19,6 +20,8 @@
     "grammy": "^1.30.0",
     "@anthropic-ai/sdk": "^0.60.0",
     "qrcode": "^1.5.4",
-    "viem": "^2.21.0"
+    "viem": "^2.21.0",
+    "@x402/core": "~2.33.0",
+    "@x402/hedera": "~2.33.0"
   }
 }

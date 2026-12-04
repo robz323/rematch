@@ -3,9 +3,10 @@ import QRCode from "qrcode";
 import { config } from "./config.js";
 import { getHbarBalance, hashscan, logEvent } from "./hedera.js";
 import { analyzeItem, MAX_DISCOUNT } from "./agents/seller.js";
-import { createListing, deals, getListing, negotiations, updateListing } from "./store.js";
+import { createListing, deals, getListing, negotiations, searches, updateListing } from "./store.js";
 import { WELCOME_BALANCE_MXN, ensureWallet, fundDeal, pesoBalance, releaseDeal, txLink } from "./onchain.js";
-import { findMatches, parseRequest } from "./agents/buyer.js";
+import { buyPriceReport, priceCheckHbar, startX402Server, x402Enabled } from "./x402.js";
+import { findMatches, parseRequest, scoreListing } from "./agents/buyer.js";
 import { negotiate } from "./agents/negotiation.js";
 import { clean, listingCard, mxn } from "./format.js";
 
@@ -31,7 +32,7 @@ bot.command("start", async (ctx) => {
       "Tu agente vende tu equipo deportivo por ti: palas, bicis, tenis, relojes y más.\n\n" +
       "Mándame una foto de lo que quieres vender. Si quieres, agrega en el texto el estado o cuánto quieres por él.\n\n" +
       "¿Buscas algo? Escribe /buscar y lo que quieres, por ejemplo:\n/buscar pala de pádel, tengo 1,500\n\n" +
-      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/cartera  ver tu saldo\n/ping  probar que estoy vivo",
+      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/busquedas  lo que tu agente está buscando 24/7\n/cartera  ver tu saldo\n/ping  probar que estoy vivo",
   );
 });
 
@@ -140,6 +141,9 @@ bot.callbackQuery(/^pub:(.+)$/, async (ctx) => {
       (txId ? `\n\n🔗 Registro en Hedera: ${hashscan(`topic/${config.hedera.topicId()}`)}` : ""),
     { parse_mode: "Markdown", link_preview_options: { is_disabled: true } },
   );
+
+  // Los agentes compradores que estaban esperando algo asi se ponen a trabajar solos
+  wakeUpSearches(getListing(listing.id)).catch((err) => console.error("Busqueda activa:", err));
 });
 
 // El siguiente texto que escriba el vendedor: un precio nuevo o una correccion
@@ -209,6 +213,98 @@ bot.on("message:text", async (ctx, next) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const LABEL = { buyer: "🛒 Agente comprador", seller: "🏷️ Agente vendedor" };
 
+const publicCard = (listing) => listingCard({ ...listing, floor_price_mxn: undefined }).split("\n🤝")[0];
+
+/**
+ * El agente comprador negocia un anuncio para una persona y le cuenta todo en su chat.
+ * Se usa con /buscar y tambien cuando una busqueda activa encuentra algo nuevo (24/7).
+ */
+async function runNegotiation({ api, chatId, buyer, listing, budget, intro, searchId }) {
+  await api.sendPhoto(chatId, listing.photoFileId, {
+    caption: `${intro}\n\n${publicCard(listing)}\n\n🛒 Voy a negociar por ti. Tu tope: *${mxn(budget)}*`,
+    parse_mode: "Markdown",
+  });
+
+  const neg = negotiations.create({
+    listingId: listing.id,
+    buyerId: buyer.id,
+    buyerName: buyer.name,
+    buyerChatId: chatId,
+    sellerChatId: listing.chatId,
+    budget,
+    searchId,
+    status: "negotiating",
+  });
+  await audit({ type: "negotiation_started", negotiationId: neg.id, listingId: listing.id, listPriceMxn: listing.suggested_price_mxn, auto: Boolean(searchId) });
+
+  // Antes de negociar, el agente comprador compra un reporte de precio de mercado con x402
+  let intel = null;
+  if (x402Enabled() && config.hedera.tokenId()) {
+    try {
+      await api.sendChatAction(chatId, "typing").catch(() => {});
+      const wallet = await ensureWallet(buyerWalletKey(buyer.id, listing.sellerId), `${buyer.name} (comprador)`);
+      const { report, txId } = await buyPriceReport(wallet, listing.id);
+      intel = report;
+      await audit({ type: "x402_price_report", negotiationId: neg.id, payer: wallet.accountId, txId });
+      await api.sendMessage(chatId,
+        `${LABEL.buyer}\nAntes de ofertar, le pagué ${priceCheckHbar()} ℏ con x402 a un servicio de precios. ` +
+          `Precio justo: ${mxn(report.fairMinMxn)} a ${mxn(report.fairMaxMxn)}.` +
+          (txId ? `\n🔗 Pago x402 en Hedera: ${txLink(txId)}` : ""),
+        { link_preview_options: { is_disabled: true } });
+    } catch (err) {
+      console.error("x402 price report:", err.message);
+    }
+  }
+
+  const result = await negotiate({
+    listing,
+    budget,
+    intel,
+    onMessage: async (m) => {
+      await api.sendChatAction(chatId, "typing").catch(() => {});
+      await sleep(1200);
+      await api.sendMessage(chatId, `${LABEL[m.from]}\n${m.text}`);
+      await audit({ type: "offer", negotiationId: neg.id, from: m.from, round: m.round, priceMxn: m.price });
+    },
+  });
+
+  negotiations.update(neg.id, { status: result.outcome, price: result.price, rounds: result.rounds });
+  await sleep(800);
+
+  if (result.outcome === "deal") {
+    await announceDeal(api, chatId, neg.id, listing, result.price);
+    return result;
+  }
+  if (result.outcome === "needs_approval") {
+    await api.sendMessage(chatId,
+      `✋ El vendedor no baja de *${mxn(result.price)}* y tu tope era ${mxn(budget)}.\n\nNo voy a pasar tu presupuesto sin tu permiso. ¿Lo subo?`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: new InlineKeyboard()
+          .text(`✅ Sí, subir a ${mxn(result.price)}`, `approve:${neg.id}`)
+          .text("❌ No, déjalo", `reject:${neg.id}`),
+      });
+    return result;
+  }
+  await audit({ type: "no_deal", negotiationId: neg.id });
+  await api.sendMessage(chatId,
+    `🤷 No hubo trato: el vendedor pide mínimo ${mxn(result.price ?? listing.floor_price_mxn)}, muy arriba de tu tope de ${mxn(budget)}.`);
+  return result;
+}
+
+// Guarda la busqueda para que el agente siga buscando 24/7
+function saveSearch(ctx, query, search) {
+  return searches.create({
+    userId: ctx.from.id,
+    userName: ctx.from.first_name,
+    chatId: ctx.chat.id,
+    query,
+    search,
+    budget: search.max_budget_mxn,
+    status: "active",
+  });
+}
+
 bot.command("buscar", async (ctx) => {
   const query = ctx.match?.trim();
   if (!query) return ctx.reply("Dime qué buscas y tu presupuesto, por ejemplo:\n/buscar pala de pádel, tengo 1,500");
@@ -228,64 +324,87 @@ bot.command("buscar", async (ctx) => {
 
   const [listing] = findMatches(search);
   if (!listing) {
-    return ctx.reply(`🔎 Busqué "${search.summary}" y por ahora no hay nada publicado. Te aviso cuando aparezca algo.`);
-  }
-
-  const budget = search.max_budget_mxn;
-  await ctx.replyWithPhoto(listing.photoFileId, {
-    caption: `🔎 Encontré esto para ti:\n\n${listingCard({ ...listing, floor_price_mxn: undefined }).split("\n🤝")[0]}\n\n🛒 Voy a negociar por ti. Tu tope: *${mxn(budget)}*`,
-    parse_mode: "Markdown",
-  });
-
-  const neg = negotiations.create({
-    listingId: listing.id,
-    buyerId: ctx.from.id,
-    buyerName: ctx.from.first_name,
-    buyerChatId: ctx.chat.id,
-    sellerChatId: listing.chatId,
-    budget,
-    status: "negotiating",
-  });
-  await audit({ type: "negotiation_started", negotiationId: neg.id, listingId: listing.id, listPriceMxn: listing.suggested_price_mxn });
-
-  const result = await negotiate({
-    listing,
-    budget,
-    onMessage: async (m) => {
-      await ctx.replyWithChatAction("typing");
-      await sleep(1200);
-      await ctx.reply(`${LABEL[m.from]}\n${m.text}`);
-      await audit({ type: "offer", negotiationId: neg.id, from: m.from, round: m.round, priceMxn: m.price });
-    },
-  });
-
-  negotiations.update(neg.id, { status: result.outcome, price: result.price, rounds: result.rounds });
-  await sleep(800);
-
-  if (result.outcome === "deal") return announceDeal(ctx, neg.id, listing, result.price);
-
-  if (result.outcome === "needs_approval") {
+    const saved = saveSearch(ctx, query, search);
+    await audit({ type: "search_saved", searchId: saved.id, category: search.category, budgetMxn: search.max_budget_mxn });
     return ctx.reply(
-      `✋ El vendedor no baja de *${mxn(result.price)}* y tu tope era ${mxn(budget)}.\n\nNo voy a pasar tu presupuesto sin tu permiso. ¿Lo subo?`,
-      {
-        parse_mode: "Markdown",
-        reply_markup: new InlineKeyboard()
-          .text(`✅ Sí, subir a ${mxn(result.price)}`, `approve:${neg.id}`)
-          .text("❌ No, déjalo", `reject:${neg.id}`),
-      },
+      `🔎 Busqué "${search.summary}" y por ahora no hay nada publicado.\n\n` +
+        `🤖 *Tu agente se queda buscando 24/7.* En cuanto alguien publique algo así, lo negocio por ti sin pasar de ${mxn(search.max_budget_mxn)} y te aviso.\n\n` +
+        `Ve lo que estoy buscando con /busquedas`,
+      { parse_mode: "Markdown" },
     );
   }
 
-  await audit({ type: "no_deal", negotiationId: neg.id });
-  return ctx.reply(`🤷 No hubo trato: el vendedor pide mínimo ${mxn(result.price ?? listing.floor_price_mxn)}, muy arriba de tu tope de ${mxn(budget)}. Sigo buscando.`);
+  const result = await runNegotiation({
+    api: ctx.api,
+    chatId: ctx.chat.id,
+    buyer: { id: ctx.from.id, name: ctx.from.first_name },
+    listing,
+    budget: search.max_budget_mxn,
+    intro: "🔎 Encontré esto para ti:",
+  });
+  if (result.outcome === "no_deal") {
+    saveSearch(ctx, query, search);
+    await ctx.reply("🤖 Me quedo buscando otras opciones 24/7 y te aviso. Ve /busquedas");
+  }
 });
 
-async function announceDeal(ctx, negId, listing, price) {
+// Cuando se publica algo nuevo, despierta a los agentes compradores que buscaban eso
+async function wakeUpSearches(listing) {
+  if (!listing || listing.status !== "published") return;
+  const candidates = searches
+    .list((s) => s.status === "active")
+    .map((s) => ({ s, score: scoreListing(s.search, listing) }))
+    .filter((c) => c.score > 0)
+    .sort((a, b) => b.score - a.score || a.s.createdAt.localeCompare(b.s.createdAt));
+  if (!candidates.length) return;
+
+  // El primero que lo estaba buscando negocia primero
+  const { s } = candidates[0];
+  searches.update(s.id, { status: "negotiating", lastListingId: listing.id });
+  await sleep(2500);
+  await bot.api.sendMessage(s.chatId,
+    `🔔 *¡Tu agente encontró algo!*\n\nMientras no estabas, alguien publicó algo que coincide con tu búsqueda: "${clean(s.search.summary)}".`,
+    { parse_mode: "Markdown" });
+
+  const result = await runNegotiation({
+    api: bot.api,
+    chatId: s.chatId,
+    buyer: { id: s.userId, name: s.userName },
+    listing,
+    budget: s.budget,
+    intro: "🔎 Lo encontré mientras no estabas:",
+    searchId: s.id,
+  });
+  searches.update(s.id, { status: result.outcome === "no_deal" ? "active" : "matched" });
+}
+
+bot.command("busquedas", async (ctx) => {
+  const mine = searches.list((s) => s.userId === ctx.from.id && s.status === "active");
+  if (!mine.length) return ctx.reply("No tienes búsquedas activas. Usa /buscar y si no hay nada, tu agente se queda buscando 24/7.");
+  const kb = new InlineKeyboard();
+  mine.forEach((s, i) => kb.text(`❌ Cancelar búsqueda ${i + 1}`, `unsearch:${s.id}`).row());
+  const line = (s, i) => {
+    const summary = clean(s.search.summary);
+    return `${i + 1}. ${summary}${summary.includes("$") ? "" : ` (tope ${mxn(s.budget)})`}`;
+  };
+  return ctx.reply("🤖 *Tu agente está buscando 24/7:*\n\n" + mine.map(line).join("\n"), {
+    parse_mode: "Markdown",
+    reply_markup: kb,
+  });
+});
+
+bot.callbackQuery(/^unsearch:(.+)$/, async (ctx) => {
+  searches.update(ctx.match[1], { status: "cancelled" });
+  await ctx.answerCallbackQuery("Búsqueda cancelada");
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+});
+
+async function announceDeal(api, chatId, negId, listing, price) {
   negotiations.update(negId, { status: "deal", price });
   updateListing(listing.id, { status: "reserved", reservedBy: negId });
   const txId = await audit({ type: "deal", negotiationId: negId, listingId: listing.id, priceMxn: price });
 
-  await ctx.reply(
+  await api.sendMessage(chatId,
     `🤝 *¡Trato cerrado en ${mxn(price)}!*\n\n${clean(listing.title)}\nPublicado en ${mxn(listing.suggested_price_mxn)}, ahorraste ${mxn(listing.suggested_price_mxn - price)}.\n\n` +
       `🔒 Con *Pago protegido* tu dinero queda guardado y el vendedor lo recibe solo cuando tú le muestres tu código QR al recibir el artículo. Si no hay entrega en 72 horas, te lo regresamos.` +
       (txId ? `\n\n🔗 Negociación registrada en Hedera: ${hashscan(`topic/${config.hedera.topicId()}`)}` : ""),
@@ -293,12 +412,11 @@ async function announceDeal(ctx, negId, listing, price) {
       parse_mode: "Markdown",
       link_preview_options: { is_disabled: true },
       reply_markup: new InlineKeyboard().text("🔒 Pagar protegido", `pay:${negId}`),
-    },
-  );
+    });
 
   // Aviso al vendedor si es otra persona
-  if (listing.chatId && listing.chatId !== ctx.chat.id) {
-    await ctx.api.sendMessage(listing.chatId,
+  if (listing.chatId && listing.chatId !== chatId) {
+    await api.sendMessage(listing.chatId,
       `🎉 Tu agente vendió *${clean(listing.title)}* en ${mxn(price)}. En cuanto el comprador pague, el dinero queda protegido hasta la entrega.`,
       { parse_mode: "Markdown" }).catch(() => {});
   }
@@ -311,17 +429,18 @@ bot.callbackQuery(/^approve:(.+)$/, async (ctx) => {
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
   await audit({ type: "human_approval", negotiationId: neg.id, approved: true, priceMxn: neg.price });
   await ctx.reply(`${LABEL.buyer}\nVa, mi humano autorizó. Cerramos en ${mxn(neg.price)}.`);
-  return announceDeal(ctx, neg.id, getListing(neg.listingId), neg.price);
+  return announceDeal(ctx.api, ctx.chat.id, neg.id, getListing(neg.listingId), neg.price);
 });
 
 bot.callbackQuery(/^reject:(.+)$/, async (ctx) => {
   const neg = negotiations.get(ctx.match[1]);
   if (!neg) return ctx.answerCallbackQuery();
   negotiations.update(neg.id, { status: "rejected" });
+  if (neg.searchId) searches.update(neg.searchId, { status: "active" });
   await ctx.answerCallbackQuery("Listo");
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
   await audit({ type: "human_approval", negotiationId: neg.id, approved: false });
-  await ctx.reply("👍 No pasé tu presupuesto. Sigo buscando opciones para ti.");
+  await ctx.reply("👍 No pasé tu presupuesto. Sigo buscando opciones para ti 24/7.");
 });
 
 // ---------- Pago protegido (escrow en Hedera) ----------
@@ -434,5 +553,6 @@ async function handleRelease(ctx, payload) {
 
 bot.catch((err) => console.error("Error en el bot:", err));
 
+await startX402Server().catch((err) => console.error("No se pudo iniciar x402:", err.message));
 console.log("Rematch bot corriendo. Ctrl+C para detener.");
 bot.start();

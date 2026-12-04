@@ -27,20 +27,23 @@ export async function parseRequest(text) {
   });
 }
 
-// Busca anuncios publicados que coincidan. Prioriza categoria y palabras clave.
-export function findMatches(search) {
+// Que tanto coincide un anuncio con una busqueda (0 = nada). Prioriza categoria y palabras clave.
+export function scoreListing(search, l) {
   const kws = (search.keywords ?? []).map((k) => k.toLowerCase());
+  const hay = `${l.title} ${l.brand} ${l.model} ${l.description}`.toLowerCase();
+  let score = 0;
+  if (l.category === search.category) score += 10;
+  for (const k of kws) if (hay.includes(k)) score += 3;
+  if (search.max_budget_mxn && l.floor_price_mxn <= search.max_budget_mxn * 1.15) score += 2;
+  return score >= 10 || (score > 0 && search.category === "otro") ? score : 0;
+}
+
+// Busca anuncios publicados que coincidan, del mejor al peor.
+export function findMatches(search) {
   return listings
     .list((l) => l.status === "published")
-    .map((l) => {
-      const hay = `${l.title} ${l.brand} ${l.model} ${l.description}`.toLowerCase();
-      let score = 0;
-      if (l.category === search.category) score += 10;
-      for (const k of kws) if (hay.includes(k)) score += 3;
-      if (search.max_budget_mxn && l.floor_price_mxn <= search.max_budget_mxn) score += 2;
-      return { listing: l, score };
-    })
-    .filter((m) => m.score >= 10 || (m.score > 0 && search.category === "otro"))
+    .map((listing) => ({ listing, score: scoreListing(search, listing) }))
+    .filter((m) => m.score > 0)
     .sort((a, b) => b.score - a.score)
     .map((m) => m.listing);
 }

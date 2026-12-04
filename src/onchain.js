@@ -68,6 +68,18 @@ export async function deployEscrow(tokenId) {
   return receipt.contractId.toString();
 }
 
+// Cuenta ECDSA dedicada para el facilitador x402 (separada del operador y de los vendedores)
+export async function createFacilitatorAccount() {
+  const key = PrivateKey.generateECDSA();
+  const tx = await new AccountCreateTransaction()
+    .setECDSAKeyWithAlias(key)
+    .setInitialBalance(new Hbar(30))
+    .setAccountMemo("Rematch x402 facilitator (fee payer)")
+    .execute(getClient());
+  const accountId = (await tx.getReceipt(getClient())).accountId.toString();
+  return { accountId, privateKey: key.toStringRaw() };
+}
+
 // ---------- Carteras de agente ----------
 
 /**
@@ -187,6 +199,7 @@ export async function releaseDeal({ negotiationId, secretHex }) {
 
 // Link de HashScan para una transaccion (formato 0.0.x-segundos-nanos)
 export function txLink(txId) {
+  if (!txId.includes("@")) return `https://hashscan.io/${config.hedera.network}/transaction/${txId}`;
   const [acct, ts] = txId.split("@");
   const [s, n] = ts.split(".");
   return `https://hashscan.io/${config.hedera.network}/transaction/${acct}-${s}-${n}`;

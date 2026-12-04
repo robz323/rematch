@@ -63,17 +63,24 @@ export class SellerAgent {
 
 export class BuyerAgent {
   #budget; // privado: el vendedor nunca lo ve
-  constructor(budget) {
+  constructor(budget, intel = null) {
     this.#budget = budget;
+    this.intel = intel; // reporte de mercado comprado con x402 (opcional)
   }
 
   async open(item, list) {
-    this.offer = round10(Math.min(this.#budget, list) * 0.8);
+    let offer = Math.min(this.#budget, list) * 0.8;
+    // Con el reporte de mercado, abre cerca del minimo justo (sin pasar su presupuesto)
+    if (this.intel?.fairMinMxn) offer = Math.min(this.#budget, list * 0.95, Math.max(offer, this.intel.fairMinMxn * 0.95));
+    this.offer = round10(offer);
     this.list = list;
+    const market = this.intel?.fairMinMxn
+      ? ` Segun un reporte de mercado, el precio justo esta entre ${fmt(this.intel.fairMinMxn)} y ${fmt(this.intel.fairMaxMxn)}.`
+      : "";
     return {
       action: "offer",
       price: this.offer,
-      text: await phrase("comprador", `Abres la negociacion por "${item}" (publicado en ${fmt(list)}). Ofreces ${fmt(this.offer)}.`,
+      text: await phrase("comprador", `Abres la negociacion por "${item}" (publicado en ${fmt(list)}). Ofreces ${fmt(this.offer)}.${market}`,
         this.offer, `Hola, me interesa. ¿Lo dejarías en ${fmt(this.offer)}?`),
     };
   }
@@ -110,9 +117,9 @@ export class BuyerAgent {
  * onMessage({ from, text, price, round }) se llama con cada mensaje.
  * Regresa { outcome: "deal" | "needs_approval" | "no_deal", price, rounds }.
  */
-export async function negotiate({ listing, budget, onMessage }) {
+export async function negotiate({ listing, budget, onMessage, intel = null }) {
   const seller = new SellerAgent(listing);
-  const buyer = new BuyerAgent(budget);
+  const buyer = new BuyerAgent(budget, intel);
   const rounds = [];
   const emit = async (from, msg) => {
     const m = { from, text: msg.text, price: msg.price, round: rounds.length + 1 };

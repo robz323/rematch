@@ -53,6 +53,7 @@ export const listings = collection("listings");
 export const negotiations = collection("negotiations");
 export const wallets = collection("wallets"); // demo: llaves custodiadas por el bot
 export const deals = collection("deals");
+export const searches = collection("searches"); // busquedas activas: el agente sigue buscando
 
 // Compatibilidad con el paso 2
 export const createListing = (d) => listings.create({ status: "draft", ...d });

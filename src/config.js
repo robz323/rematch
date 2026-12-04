@@ -24,4 +24,12 @@ export const config = {
     tokenId: () => process.env.HEDERA_TOKEN_ID?.trim() || null,
     escrowId: () => process.env.ESCROW_CONTRACT_ID?.trim() || null,
   },
+  x402: {
+    network: `hedera:${process.env.HEDERA_NETWORK?.trim() || "testnet"}`,
+    port: Number(process.env.X402_PORT || 4021),
+    facilitatorAccountId: () => process.env.FACILITATOR_ACCOUNT_ID?.trim() || null,
+    facilitatorPrivateKey: () => process.env.FACILITATOR_PRIVATE_KEY?.trim().replace(/^0x/, "") || null,
+    // Precio del servicio de precios (pago por consulta), en tinybars: 0.1 HBAR
+    priceCheckTinybars: process.env.X402_PRICE_TINYBARS?.trim() || "10000000",
+  },
 };
