@@ -3,8 +3,9 @@ import QRCode from "qrcode";
 import { config } from "./config.js";
 import { getHbarBalance, hashscan, logEvent } from "./hedera.js";
 import { analyzeItem, MAX_DISCOUNT } from "./agents/seller.js";
-import { createListing, deals, getListing, negotiations, searches, updateListing } from "./store.js";
-import { WELCOME_BALANCE_MXN, ensureWallet, fundDeal, pesoBalance, releaseDeal, txLink } from "./onchain.js";
+import { createListing, deals, getListing, identities, negotiations, searches, updateListing } from "./store.js";
+import { ensEnabled, namesFor, readTexts, registerIdentity, sepoliaTx, updateReputation } from "./ens.js";
+import { WELCOME_BALANCE_MXN, ensureWallet, fundDeal, pesoBalance, releaseDeal, topUp, txLink } from "./onchain.js";
 import { buyPriceReport, priceCheckHbar, startX402Server, x402Enabled } from "./x402.js";
 import { findMatches, parseRequest, scoreListing } from "./agents/buyer.js";
 import { negotiate } from "./agents/negotiation.js";
@@ -32,7 +33,7 @@ bot.command("start", async (ctx) => {
       "Tu agente vende tu equipo deportivo por ti: palas, bicis, tenis, relojes y más.\n\n" +
       "Mándame una foto de lo que quieres vender. Si quieres, agrega en el texto el estado o cuánto quieres por él.\n\n" +
       "¿Buscas algo? Escribe /buscar y lo que quieres, por ejemplo:\n/buscar pala de pádel, tengo 1,500\n\n" +
-      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/busquedas  lo que tu agente está buscando 24/7\n/cartera  ver tu saldo\n/ping  probar que estoy vivo",
+      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/busquedas  lo que tu agente está buscando 24/7\n/cartera  ver tu saldo\n/recargar  cargar pesos de prueba\n/pagar  compras cerradas pendientes de pago\n/perfil  tu identidad y reputación en ENS\n/ping  probar que estoy vivo",
   );
 });
 
@@ -43,15 +44,53 @@ async function showWallet(ctx) {
     return ctx.reply(`Saldo de la cuenta operadora en Hedera: ${await getHbarBalance()}`);
   }
   await ctx.replyWithChatAction("typing");
-  const w = await ensureWallet(ctx.from.id, ctx.from.first_name);
-  // Recien creada, el Mirror Node todavia no la ve: ya sabemos que tiene el saldo de bienvenida.
-  const balance = w.created ? WELCOME_BALANCE_MXN : await pesoBalance(w.accountId);
+  // Cada persona tiene dos agentes con su propia cartera: el vendedor cobra, el comprador paga.
+  const seller = await ensureWallet(ctx.from.id, ctx.from.first_name);
+  const buyer = await ensureWallet(`${ctx.from.id}-comprador`, `${ctx.from.first_name} (comprador)`);
+  const bal = async (w) => (w.created ? WELCOME_BALANCE_MXN : await pesoBalance(w.accountId));
+  const [sb, bb] = await Promise.all([bal(seller), bal(buyer)]);
+  const net = config.hedera.network;
   await ctx.reply(
-    (w.created ? `👛 Te creé tu cartera Rematch con ${mxn(WELCOME_BALANCE_MXN)} pesos de prueba para que pruebes comprar y vender.\n\n` : "") +
-      `👛 Tu cartera: *${mxn(balance ?? 0)}* (pesos de prueba)\n\n🔗 Ver en Hedera: https://hashscan.io/${config.hedera.network}/account/${w.accountId}`,
+    (seller.created || buyer.created ? `👛 Te creé tus carteras Rematch con ${mxn(WELCOME_BALANCE_MXN)} pesos de prueba cada una.\n\n` : "") +
+      `🏷️ *Agente vendedor* (lo que cobras): *${mxn(sb ?? 0)}*\n🔗 https://hashscan.io/${net}/account/${seller.accountId}\n\n` +
+      `🛒 *Agente comprador* (para pagar): *${mxn(bb ?? 0)}*\n🔗 https://hashscan.io/${net}/account/${buyer.accountId}\n\n` +
+      `¿Te falta saldo para comprar? /recargar`,
     { parse_mode: "Markdown", link_preview_options: { is_disabled: true } },
   );
 }
+
+// Recarga de pesos de prueba para el demo (en produccion: deposito por SPEI)
+bot.command("recargar", async (ctx) => {
+  if (!config.hedera.tokenId()) return ctx.reply("El peso de prueba no está configurado.");
+  await ctx.replyWithChatAction("typing");
+  try {
+    const buyer = await ensureWallet(`${ctx.from.id}-comprador`, `${ctx.from.first_name} (comprador)`);
+    const txId = await topUp(buyer.accountId);
+    await audit({ type: "demo_topup", account: buyer.accountId, mxn: WELCOME_BALANCE_MXN });
+    const balance = await pesoBalance(buyer.accountId, { afterMs: 5000 });
+    await ctx.reply(
+      `💸 Le cargué ${mxn(WELCOME_BALANCE_MXN)} pesos de prueba a la cartera de tu agente comprador.` +
+        (balance !== null ? `\n👛 Saldo para comprar: ${mxn(balance)}` : "") +
+        `\n\n🔗 ${txLink(txId)}\n\n(En producción esto sería un depósito por SPEI.)`,
+      { link_preview_options: { is_disabled: true } },
+    );
+  } catch (err) {
+    console.error(err);
+    await ctx.reply("No pude recargar tu cartera. Intenta en un momento.");
+  }
+});
+
+// Tratos cerrados que todavia no se pagan (por ejemplo, si faltaba saldo)
+bot.command("pagar", async (ctx) => {
+  const pending = negotiations.list((n) => n.buyerId === ctx.from.id && n.status === "deal" && !deals.get(n.id));
+  if (!pending.length) return ctx.reply("No tienes compras pendientes de pago.");
+  const kb = new InlineKeyboard();
+  const lines = pending.map((n, i) => {
+    kb.text(`🔒 Pagar ${i + 1}: ${mxn(n.price)}`, `pay:${n.id}`).row();
+    return `${i + 1}. ${clean(getListing(n.listingId)?.title)} · ${mxn(n.price)}`;
+  });
+  return ctx.reply(`🛒 *Compras cerradas pendientes de pago:*\n\n${lines.join("\n")}`, { parse_mode: "Markdown", reply_markup: kb });
+});
 
 bot.command(["cartera", "saldo"], async (ctx) => {
   try {
@@ -144,6 +183,8 @@ bot.callbackQuery(/^pub:(.+)$/, async (ctx) => {
 
   // Los agentes compradores que estaban esperando algo asi se ponen a trabajar solos
   wakeUpSearches(getListing(listing.id)).catch((err) => console.error("Busqueda activa:", err));
+  // Identidad ENS del vendedor y sus agentes (una sola vez, en segundo plano)
+  ensureIdentity(ctx.api, ctx.from, ctx.chat.id);
 });
 
 // El siguiente texto que escriba el vendedor: un precio nuevo o una correccion
@@ -209,9 +250,80 @@ bot.on("message:text", async (ctx, next) => {
   });
 });
 
+const LABEL = { buyer: "🛒 Agente comprador", seller: "🏷️ Agente vendedor" };
+// ---------- Identidad ENS (ENSv2 en Sepolia) ----------
+let botUsername = null;
+const ensInFlight = new Map(); // userId -> Promise
+
+const identityOf = (userId) => identities.get(String(userId));
+
+// Nombre para mostrar de un agente: su ENS si ya existe
+function agentLabel(role, userId) {
+  const id = identityOf(userId);
+  const emoji = role === "seller" ? "🏷️" : "🛒";
+  if (id?.status === "ready") return `${emoji} ${role === "seller" ? id.names.seller : id.names.buyer}`;
+  return LABEL[role];
+}
+
+/** Crea la identidad ENS del usuario y sus agentes (en segundo plano, una sola vez). */
+function ensureIdentity(api, user, chatId) {
+  if (!ensEnabled()) return null;
+  const existing = identityOf(user.id);
+  if (existing?.status === "ready") return Promise.resolve(existing);
+  if (ensInFlight.has(user.id)) return ensInFlight.get(user.id);
+
+  const job = (async () => {
+    const taken = (h) => identities.list((i) => i.names?.handle === h && i.id !== String(user.id)).length > 0;
+    const names = namesFor(user.first_name, user.id, taken);
+    identities.put(String(user.id), { names, status: "creating", chatId });
+    const seller = await ensureWallet(user.id, user.first_name);
+    const buyerW = await ensureWallet(`${user.id}-comprador`, `${user.first_name} (comprador)`);
+    const txs = await registerIdentity({
+      names,
+      firstName: user.first_name,
+      hederaAccount: seller.accountId,
+      sellerEvm: seller.evmAddress,
+      buyerEvm: buyerW.evmAddress,
+      x402Endpoint: `http://localhost:${config.x402.port}/x402/price-check/{listingId}`,
+      botUsername,
+    });
+    const identity = identities.put(String(user.id), { names, status: "ready", txs, chatId });
+    await audit({ type: "ens_identity", user: names.user, seller: names.seller, buyer: names.buyer });
+    await api.sendMessage(chatId,
+      `🪪 *Tu identidad ya está en ENS*\n\n` +
+        `👤 Tú: \`${names.user}\`\n🏷️ Tu agente vendedor: \`${names.seller}\`\n🛒 Tu agente comprador: \`${names.buyer}\`\n\n` +
+        `Ahí queda tu reputación de vendedor y el perfil de tus agentes, verificable por cualquiera.\n🔗 ${sepoliaTx(txs.user)}`,
+      { parse_mode: "Markdown", link_preview_options: { is_disabled: true } }).catch(() => {});
+    return identity;
+  })()
+    .catch((err) => {
+      console.error("ENS identity:", err.message);
+      identities.update(String(user.id), { status: "error", error: err.message });
+      return null;
+    })
+    .finally(() => ensInFlight.delete(user.id));
+  ensInFlight.set(user.id, job);
+  return job;
+}
+
+bot.command("perfil", async (ctx) => {
+  if (!ensEnabled()) return ctx.reply("La identidad ENS todavía no está configurada (npm run setup:ens).");
+  const id = identityOf(ctx.from.id);
+  if (id?.status !== "ready") {
+    ensureIdentity(ctx.api, ctx.from, ctx.chat.id);
+    return ctx.reply("🪪 Estoy creando tu identidad en ENS para ti y tus agentes. Te aviso en cuanto esté lista (tarda un minuto).");
+  }
+  await ctx.replyWithChatAction("typing");
+  const rep = await readTexts(id.names.user, ["rematch.sales", "rematch.deliveries", "rematch.volume-mxn"]);
+  return ctx.reply(
+    `🪪 *Tu perfil en ENS*\n\n👤 \`${id.names.user}\`\n🏷️ \`${id.names.seller}\`\n🛒 \`${id.names.buyer}\`\n\n` +
+      `⭐ Reputación on-chain: ${rep["rematch.sales"] ?? 0} ventas, ${rep["rematch.deliveries"] ?? 0} entregas cumplidas, ${mxn(Number(rep["rematch.volume-mxn"] ?? 0))} vendidos.`,
+    { parse_mode: "Markdown" },
+  );
+});
+
 // ---------- Agente comprador + negociacion entre agentes ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const LABEL = { buyer: "🛒 Agente comprador", seller: "🏷️ Agente vendedor" };
 
 const publicCard = (listing) => listingCard({ ...listing, floor_price_mxn: undefined }).split("\n🤝")[0];
 
@@ -237,6 +349,20 @@ async function runNegotiation({ api, chatId, buyer, listing, budget, intro, sear
   });
   await audit({ type: "negotiation_started", negotiationId: neg.id, listingId: listing.id, listPriceMxn: listing.suggested_price_mxn, auto: Boolean(searchId) });
 
+  // Antes de negociar, el agente comprador revisa la reputacion del vendedor en ENS
+  const sellerId = identityOf(listing.sellerId);
+  if (ensEnabled() && sellerId?.status === "ready") {
+    try {
+      const rep = await readTexts(sellerId.names.user, ["rematch.sales", "rematch.deliveries"]);
+      await api.sendMessage(chatId,
+        `${agentLabel("buyer", buyer.id)}\nRevisé la reputación del vendedor en ENS: \`${sellerId.names.user}\`\n` +
+          `⭐ ${rep["rematch.sales"] ?? 0} ventas · ${rep["rematch.deliveries"] ?? 0} entregas cumplidas`,
+        { parse_mode: "Markdown" });
+    } catch (err) {
+      console.error("ENS reputacion:", err.message);
+    }
+  }
+
   // Antes de negociar, el agente comprador compra un reporte de precio de mercado con x402
   let intel = null;
   if (x402Enabled() && config.hedera.tokenId()) {
@@ -247,7 +373,7 @@ async function runNegotiation({ api, chatId, buyer, listing, budget, intro, sear
       intel = report;
       await audit({ type: "x402_price_report", negotiationId: neg.id, payer: wallet.accountId, txId });
       await api.sendMessage(chatId,
-        `${LABEL.buyer}\nAntes de ofertar, le pagué ${priceCheckHbar()} ℏ con x402 a un servicio de precios. ` +
+        `${agentLabel("buyer", buyer.id)}\nAntes de ofertar, le pagué ${priceCheckHbar()} ℏ con x402 a un servicio de precios. ` +
           `Precio justo: ${mxn(report.fairMinMxn)} a ${mxn(report.fairMaxMxn)}.` +
           (txId ? `\n🔗 Pago x402 en Hedera: ${txLink(txId)}` : ""),
         { link_preview_options: { is_disabled: true } });
@@ -263,7 +389,7 @@ async function runNegotiation({ api, chatId, buyer, listing, budget, intro, sear
     onMessage: async (m) => {
       await api.sendChatAction(chatId, "typing").catch(() => {});
       await sleep(1200);
-      await api.sendMessage(chatId, `${LABEL[m.from]}\n${m.text}`);
+      await api.sendMessage(chatId, `${agentLabel(m.from, m.from === "seller" ? listing.sellerId : buyer.id)}\n${m.text}`);
       await audit({ type: "offer", negotiationId: neg.id, from: m.from, round: m.round, priceMxn: m.price });
     },
   });
@@ -444,8 +570,8 @@ bot.callbackQuery(/^reject:(.+)$/, async (ctx) => {
 });
 
 // ---------- Pago protegido (escrow en Hedera) ----------
-// En el demo una misma persona puede ser vendedor y comprador: le damos al comprador otra cartera.
-const buyerWalletKey = (buyerId, sellerId) => (buyerId === sellerId ? `${buyerId}-comprador` : String(buyerId));
+// Cada persona tiene dos agentes, cada uno con su propia cartera: el vendedor cobra, el comprador paga.
+const buyerWalletKey = (buyerId) => `${buyerId}-comprador`;
 
 bot.callbackQuery(/^pay:(.+)$/, async (ctx) => {
   const neg = negotiations.get(ctx.match[1]);
@@ -465,7 +591,11 @@ bot.callbackQuery(/^pay:(.+)$/, async (ctx) => {
     const seller = await ensureWallet(listing.sellerId, listing.sellerName);
     const balance = buyer.created ? WELCOME_BALANCE_MXN : await pesoBalance(buyer.accountId);
     if (balance !== null && balance < neg.price) {
-      return step(`😕 Tu saldo (${mxn(balance)}) no alcanza para ${mxn(neg.price)}.`);
+      await step(`😕 Tu saldo (${mxn(balance)}) no alcanza para ${mxn(neg.price)}.`);
+      negotiations.update(neg.id, { status: "deal" }); // se puede reintentar despues de recargar
+      return ctx.reply("Usa /recargar para cargar pesos de prueba y luego toca aquí:", {
+        reply_markup: new InlineKeyboard().text("🔒 Pagar protegido", `pay:${neg.id}`),
+      });
     }
 
     await step(`🔒 Guardando ${mxn(neg.price)} en el contrato de pago protegido en Hedera...`);
@@ -542,6 +672,20 @@ async function handleRelease(ctx, payload) {
         `\n\n🔗 Ver en Hedera: ${txLink(txId)}`,
       { parse_mode: "Markdown", link_preview_options: { is_disabled: true } },
     );
+    // Reputacion del vendedor en ENS (en segundo plano)
+    const sellerIdentity = identityOf(deal.sellerId);
+    if (ensEnabled() && sellerIdentity?.status === "ready") {
+      const mine = deals.list((d) => d.sellerId === deal.sellerId && d.status === "released");
+      updateReputation(sellerIdentity.names.user, {
+        sales: mine.length,
+        deliveries: mine.length,
+        volumeMxn: mine.reduce((t, d) => t + d.priceMxn, 0),
+      })
+        .then((hash) => ctx.api.sendMessage(ctx.chat.id,
+          `⭐ Tu reputación en ENS subió: ${mine.length} ventas con entrega cumplida.\n🔗 ${sepoliaTx(hash)}`,
+          { link_preview_options: { is_disabled: true } }))
+        .catch((err) => console.error("ENS reputacion:", err.message));
+    }
     if (deal.buyerChatId !== ctx.chat.id) {
       await ctx.api.sendMessage(deal.buyerChatId, `✅ Entrega confirmada. El vendedor recibió su pago por ${clean(listing?.title)}. ¡Disfrútala! 🎾`).catch(() => {});
     }
@@ -554,5 +698,7 @@ async function handleRelease(ctx, payload) {
 bot.catch((err) => console.error("Error en el bot:", err));
 
 await startX402Server().catch((err) => console.error("No se pudo iniciar x402:", err.message));
+botUsername = (await bot.api.getMe()).username;
+console.log(ensEnabled() ? `ENS activo: ${config.ens.parent()}` : "ENS desactivado (npm run setup:ens)");
 console.log("Rematch bot corriendo. Ctrl+C para detener.");
 bot.start();

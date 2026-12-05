@@ -24,6 +24,12 @@ export const config = {
     tokenId: () => process.env.HEDERA_TOKEN_ID?.trim() || null,
     escrowId: () => process.env.ESCROW_CONTRACT_ID?.trim() || null,
   },
+  ens: {
+    botKey: () => process.env.ENS_BOT_PRIVATE_KEY?.trim() || null,
+    parent: () => process.env.ENS_PARENT_NAME?.trim() || null, // ej. rematchmarket.eth
+    resolver: () => process.env.ENS_RESOLVER_ADDRESS?.trim() || null, // Permissioned Resolver del nombre padre
+    rpcUrl: () => process.env.SEPOLIA_RPC_URL?.trim() || "https://ethereum-sepolia-rpc.publicnode.com",
+  },
   x402: {
     network: `hedera:${process.env.HEDERA_NETWORK?.trim() || "testnet"}`,
     port: Number(process.env.X402_PORT || 4021),

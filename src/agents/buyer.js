@@ -27,15 +27,28 @@ export async function parseRequest(text) {
   });
 }
 
-// Que tanto coincide un anuncio con una busqueda (0 = nada). Prioriza categoria y palabras clave.
+// Categorias que se traslapan: unos tenis de Hyrox tambien son "calzado" y sirven para el gym.
+const RELATED = [
+  ["calzado", "running", "hyrox_crossfit", "gym"],
+  ["ropa_deportiva", "running", "hyrox_crossfit", "gym", "padel", "tenis", "ciclismo"],
+  ["reloj_deportivo", "running", "ciclismo", "hyrox_crossfit"],
+  ["padel", "tenis"],
+];
+const related = (a, b) => a === b || RELATED.some((g) => g.includes(a) && g.includes(b));
+
+// Que tanto coincide un anuncio con una busqueda (0 = nada).
 export function scoreListing(search, l) {
   const kws = (search.keywords ?? []).map((k) => k.toLowerCase());
   const hay = `${l.title} ${l.brand} ${l.model} ${l.description}`.toLowerCase();
-  let score = 0;
-  if (l.category === search.category) score += 10;
-  for (const k of kws) if (hay.includes(k)) score += 3;
+  const hits = kws.filter((k) => hay.includes(k)).length;
+  const sameCat = l.category === search.category;
+  const relCat = !sameCat && related(l.category, search.category);
+
+  const matches = sameCat || (relCat && hits >= 1) || hits >= 2;
+  if (!matches) return 0;
+  let score = (sameCat ? 10 : relCat ? 6 : 0) + hits * 3;
   if (search.max_budget_mxn && l.floor_price_mxn <= search.max_budget_mxn * 1.15) score += 2;
-  return score >= 10 || (score > 0 && search.category === "otro") ? score : 0;
+  return score;
 }
 
 // Busca anuncios publicados que coincidan, del mejor al peor.

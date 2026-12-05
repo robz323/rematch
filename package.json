@@ -12,7 +12,8 @@
     "bot": "node src/bot.js",
     "setup:onchain": "node scripts/setup-onchain.js",
     "debug:tx": "node scripts/debug-tx.js",
-    "test:x402": "node scripts/x402-test.js"
+    "test:x402": "node scripts/x402-test.js",
+    "setup:ens": "node scripts/setup-ens.js"
   },
   "dependencies": {
     "@hashgraph/sdk": "^2.50.0",

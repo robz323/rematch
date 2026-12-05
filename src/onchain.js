@@ -114,6 +114,17 @@ export async function ensureWallet(key, label = "") {
   return { ...wallet, created: true };
 }
 
+// Recarga de pesos de prueba (demo): la tesoreria de tMXN le manda saldo a una cartera.
+// En produccion esto seria un deposito por SPEI convertido a stablecoin.
+export async function topUp(accountId, mxn = WELCOME_BALANCE_MXN) {
+  const tx = await new TransferTransaction()
+    .addTokenTransfer(config.hedera.tokenId(), config.hedera.accountId(), -toUnits(mxn))
+    .addTokenTransfer(config.hedera.tokenId(), accountId, toUnits(mxn))
+    .execute(getClient());
+  await tx.getReceipt(getClient());
+  return tx.transactionId.toString();
+}
+
 // Saldo en tMXN desde el Mirror Node. El Mirror Node tarda unos segundos en reflejar
 // lo mas reciente, asi que despues de un movimiento esperamos antes de consultar (afterMs).
 export async function pesoBalance(accountId, { afterMs = 0 } = {}) {
