@@ -435,6 +435,8 @@ bot.command("buscar", async (ctx) => {
   const query = ctx.match?.trim();
   if (!query) return ctx.reply("Dime qué buscas y tu presupuesto, por ejemplo:\n/buscar pala de pádel, tengo 1,500");
   if (!config.anthropic.hasKey()) return ctx.reply("Falta ANTHROPIC_API_KEY en el .env.");
+  // El comprador tambien obtiene su identidad ENS (en segundo plano, una sola vez)
+  ensureIdentity(ctx.api, ctx.from, ctx.chat.id);
 
   await ctx.replyWithChatAction("typing");
   let search;
