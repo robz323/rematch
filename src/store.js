@@ -3,7 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
-const file = (name) => path.resolve(`data/${name}.json`);
+import zlib from "node:zlib";
+
+const DATA_DIR = path.resolve(process.env.DATA_DIR || "data");
+const file = (name) => path.join(DATA_DIR, `${name}.json`);
+
+// Servidor nuevo (Railway): si el volumen esta vacio, restaura los datos desde DATA_SEED_B64
+// (generado con npm run export:data). Solo se usa una vez: si ya hay carteras, no toca nada.
+(function restoreSeed() {
+  const seed = process.env.DATA_SEED_B64?.trim();
+  if (!seed || fs.existsSync(file("wallets"))) return;
+  const files = JSON.parse(zlib.gunzipSync(Buffer.from(seed, "base64")).toString("utf8"));
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  for (const [name, content] of Object.entries(files)) fs.writeFileSync(file(name), content);
+  console.log(`Datos restaurados desde DATA_SEED_B64: ${Object.keys(files).join(", ")}`);
+})();
 
 function load(name) {
   try {
@@ -14,7 +28,7 @@ function load(name) {
 }
 
 function save(name, db) {
-  fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(file(name), JSON.stringify(db, null, 2));
 }
 
