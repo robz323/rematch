@@ -11,12 +11,22 @@ const file = (name) => path.join(DATA_DIR, `${name}.json`);
 // Servidor nuevo (Railway): si el volumen esta vacio, restaura los datos desde DATA_SEED_B64
 // (generado con npm run export:data). Solo se usa una vez: si ya hay carteras, no toca nada.
 (function restoreSeed() {
-  const seed = process.env.DATA_SEED_B64?.trim();
-  if (!seed || fs.existsSync(file("wallets"))) return;
-  const files = JSON.parse(zlib.gunzipSync(Buffer.from(seed, "base64")).toString("utf8"));
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  for (const [name, content] of Object.entries(files)) fs.writeFileSync(file(name), content);
-  console.log(`Datos restaurados desde DATA_SEED_B64: ${Object.keys(files).join(", ")}`);
+  // Limpia lo que a veces se cuela al pegar: comillas, espacios, saltos de linea, < >
+  const seed = process.env.DATA_SEED_B64?.replace(/[\s"'<>]/g, "");
+  const force = process.env.DATA_SEED_FORCE === "1"; // sobrescribe aunque ya haya datos
+  if (!seed || (fs.existsSync(file("wallets")) && !force)) return;
+  try {
+    const files = JSON.parse(zlib.gunzipSync(Buffer.from(seed, "base64")).toString("utf8"));
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    for (const [name, content] of Object.entries(files)) fs.writeFileSync(file(name), content);
+    console.log(`Datos restaurados desde DATA_SEED_B64: ${Object.keys(files).join(", ")}`);
+  } catch (err) {
+    // No tumbamos el bot: arranca con datos vacios y avisamos en los logs
+    console.error(
+      `⚠️ DATA_SEED_B64 invalido (${err.message}). Largo recibido: ${seed.length} caracteres, ` +
+        `empieza con "${seed.slice(0, 12)}" y termina con "${seed.slice(-12)}". El bot arranca sin datos previos.`,
+    );
+  }
 })();
 
 function load(name) {

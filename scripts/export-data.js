@@ -12,4 +12,6 @@ for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".json"))) {
 const b64 = zlib.gzipSync(Buffer.from(JSON.stringify(files))).toString("base64");
 fs.writeFileSync("data-seed.b64", b64);
 console.log(`Listo: data-seed.b64 (${b64.length} caracteres) con ${Object.keys(files).join(", ")}`);
+console.log(`Empieza con "${b64.slice(0, 12)}" y termina con "${b64.slice(-12)}"`);
 console.log("Abre el archivo, copia TODO su contenido y pegalo en Railway como variable DATA_SEED_B64.");
+console.log("Para copiarlo directo al portapapeles en Mac:  pbcopy < data-seed.b64");
