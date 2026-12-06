@@ -3,7 +3,7 @@ import QRCode from "qrcode";
 import { config } from "./config.js";
 import { getHbarBalance, hashscan, logEvent } from "./hedera.js";
 import { analyzeItem, MAX_DISCOUNT } from "./agents/seller.js";
-import { createListing, deals, getListing, identities, negotiations, searches, updateListing } from "./store.js";
+import { createListing, deals, getListing, identities, listings, negotiations, searches, updateListing } from "./store.js";
 import { ensEnabled, namesFor, readTexts, registerIdentity, sepoliaTx, updateReputation } from "./ens.js";
 import { WELCOME_BALANCE_MXN, ensureWallet, fundDeal, pesoBalance, releaseDeal, topUp, txLink } from "./onchain.js";
 import { buyPriceReport, priceCheckHbar, startX402Server, x402Enabled } from "./x402.js";
@@ -33,7 +33,7 @@ bot.command("start", async (ctx) => {
       "Tu agente vende tu equipo deportivo por ti: palas, bicis, tenis, relojes y más.\n\n" +
       "Mándame una foto de lo que quieres vender. Si quieres, agrega en el texto el estado o cuánto quieres por él.\n\n" +
       "¿Buscas algo? Escribe /buscar y lo que quieres, por ejemplo:\n/buscar pala de pádel, tengo 1,500\n\n" +
-      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/busquedas  lo que tu agente está buscando 24/7\n/cartera  ver tu saldo\n/recargar  cargar pesos de prueba\n/pagar  compras cerradas pendientes de pago\n/perfil  tu identidad y reputación en ENS\n/ping  probar que estoy vivo",
+      "Comandos:\n/buscar  tu agente busca y negocia por ti\n/busquedas  lo que tu agente está buscando 24/7\n/cartera  ver tu saldo\n/recargar  cargar pesos de prueba\n/pagar  compras cerradas pendientes de pago\n/misanuncios  ver o retirar tus anuncios\n/perfil  tu identidad y reputación en ENS\n/ping  probar que estoy vivo",
   );
 });
 
@@ -78,6 +78,29 @@ bot.command("recargar", async (ctx) => {
     console.error(err);
     await ctx.reply("No pude recargar tu cartera. Intenta en un momento.");
   }
+});
+
+const getListingsBy = (userId) => listings.list((l) => l.sellerId === userId && l.status === "published");
+
+// Anuncios del vendedor: verlos y retirarlos
+bot.command("misanuncios", async (ctx) => {
+  const mine = getListingsBy(ctx.from.id);
+  if (!mine.length) return ctx.reply("No tienes anuncios publicados.");
+  const kb = new InlineKeyboard();
+  mine.forEach((l, i) => kb.text(`🗑️ Retirar ${i + 1}`, `withdraw:${l.id}`).row());
+  return ctx.reply(
+    "🏷️ *Tus anuncios publicados:*\n\n" + mine.map((l, i) => `${i + 1}. ${clean(l.title)} · ${mxn(l.suggested_price_mxn)}`).join("\n"),
+    { parse_mode: "Markdown", reply_markup: kb },
+  );
+});
+
+bot.callbackQuery(/^withdraw:(.+)$/, async (ctx) => {
+  const l = getListing(ctx.match[1]);
+  if (!l || l.sellerId !== ctx.from.id) return ctx.answerCallbackQuery("No encontré ese anuncio");
+  updateListing(l.id, { status: "withdrawn" });
+  await audit({ type: "listing_withdrawn", listingId: l.id });
+  await ctx.answerCallbackQuery("Anuncio retirado");
+  await ctx.reply(`🗑️ Retiré: ${l.title}`);
 });
 
 // Tratos cerrados que todavia no se pagan (por ejemplo, si faltaba saldo)

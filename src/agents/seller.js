@@ -65,12 +65,31 @@ function normalizePrices(item) {
   return item;
 }
 
-export function applySellerRules(item) {
+/**
+ * Lee del texto del vendedor el precio que pide ("quiero unos 2,500", "$2500", "2.5k").
+ * Ignora numeros chicos como "6 meses". Si hay varios, toma el ultimo (la correccion mas reciente).
+ */
+export function parseAskFromNote(note = "") {
+  const re = /\$?\s*(\d{1,3}(?:[,.]\d{3})+|\d+(?:\.\d+)?)\s*(k|mil)?/gi;
+  let ask = null;
+  for (const m of note.matchAll(re)) {
+    let n = Number(m[1].replace(/[,.](?=\d{3}\b)/g, ""));
+    if (m[2]) n *= 1000;
+    if (n >= 100 && n <= 1_000_000) ask = Math.round(n);
+  }
+  return ask;
+}
+
+export function applySellerRules(item, sellerNote = "") {
+  // El precio que escribio el vendedor manda sobre lo que haya estimado el modelo
+  const parsed = parseAskFromNote(sellerNote);
+  if (parsed) item.seller_ask_mxn = parsed;
   normalizePrices(item);
   const ask = Number(item.seller_ask_mxn) || 0;
   if (ask > 0) {
     item.floor_price_mxn = Math.round(ask * (1 - MAX_DISCOUNT));
-    item.suggested_price_mxn = Math.max(item.suggested_price_mxn, ask);
+    // Publica cerca de lo que pidio el vendedor: nunca abajo, y como mucho 10% arriba para negociar
+    item.suggested_price_mxn = Math.min(Math.max(item.suggested_price_mxn, ask), Math.round((ask * 1.1) / 10) * 10);
   }
   return item;
 }
@@ -89,5 +108,5 @@ export async function analyzeItem({ imageBase64, mediaType = "image/jpeg", selle
       { type: "image", source: { type: "base64", media_type: mediaType, data: imageBase64 } },
     ],
   });
-  return applySellerRules(item);
+  return applySellerRules(item, sellerNote);
 }
